@@ -1,0 +1,57 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: aviation-api-wrapper
+
+aviation:
+  provider:
+    type: aviationapi
+    base-url: https://api.aviationapi.com
+    timeout:
+      connect: 3s
+      read: 5s
+  cache:
+    ttl: 1h
+    max-size: 1000
+  rate-limit:
+    client:
+      requests-per-minute: 100
+    endpoint:
+      requests-per-hour: 800
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      aviationApi:
+        register-health-indicator: true
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 3
+        minimum-number-of-calls: 5
+  retry:
+    instances:
+      aviationApi:
+        max-attempts: 3
+        wait-duration: 500ms
+        exponential-backoff-multiplier: 2
+        retry-exceptions:
+          - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.HttpServerErrorException
+        ignore-exceptions:
+          - com.sportygroup.aviation.domain.exception.AirportNotFoundException
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    tags:
+      application: ${spring.application.name}
