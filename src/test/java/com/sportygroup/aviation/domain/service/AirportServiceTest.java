@@ -5,6 +5,7 @@ import com.sportygroup.aviation.domain.exception.ProviderUnavailableException;
 import com.sportygroup.aviation.domain.model.Airport;
 import com.sportygroup.aviation.domain.port.outbound.AirportCachePort;
 import com.sportygroup.aviation.domain.port.outbound.AirportDataProvider;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -111,5 +112,16 @@ class AirportServiceTest {
 
         assertThatThrownBy(() -> airportService.getAirport("ATL"))
                 .isInstanceOf(ProviderUnavailableException.class);
+    }
+
+    @Test
+    void shouldPropagateCallNotPermittedExceptionWhenCircuitBreakerOpen() {
+        when(airportCachePort.get("ATL")).thenReturn(Optional.empty());
+        CallNotPermittedException cbException = mock(CallNotPermittedException.class);
+        when(airportDataProvider.fetchAirport("ATL")).thenThrow(cbException);
+
+        assertThatThrownBy(() -> airportService.getAirport("ATL"))
+                .isInstanceOf(CallNotPermittedException.class)
+                .isSameAs(cbException);
     }
 }

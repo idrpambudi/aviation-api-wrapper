@@ -6,6 +6,7 @@ import com.sportygroup.aviation.domain.model.Airport;
 import com.sportygroup.aviation.domain.port.inbound.GetAirportUseCase;
 import com.sportygroup.aviation.domain.port.outbound.AirportCachePort;
 import com.sportygroup.aviation.domain.port.outbound.AirportDataProvider;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -43,6 +44,9 @@ public class AirportService implements GetAirportUseCase {
 
             throw new AirportNotFoundException(normalizedCode);
         } catch (AirportNotFoundException e) {
+            throw e;
+        } catch (CallNotPermittedException e) {
+            log.warn("Circuit breaker is open for provider: {}", airportDataProvider.getProviderName());
             throw e;
         } catch (Exception e) {
             log.warn("Provider {} failed for code: {}, checking stale cache",

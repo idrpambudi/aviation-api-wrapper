@@ -29,8 +29,8 @@ public class AviationApiAdapter implements AirportDataProvider {
     private String baseUrl;
 
     @Override
-    @Retry(name = "aviationApi")
     @CircuitBreaker(name = "aviationApi")
+    @Retry(name = "aviationApi")
     public Optional<Airport> fetchAirport(String code) {
         log.info("Fetching airport data from AviationAPI for code: {}", code);
 

@@ -2,6 +2,7 @@ package com.sportygroup.aviation.adapter.inbound.rest;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.client.WireMock;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,6 +26,9 @@ class AirportControllerIntegrationTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @Autowired
+    private CircuitBreakerRegistry circuitBreakerRegistry;
 
     private static WireMockServer wireMock;
 
@@ -54,8 +58,10 @@ class AirportControllerIntegrationTest {
     }
 
     @BeforeEach
-    void resetWireMock() {
+    void resetWireMockAndCircuitBreaker() {
         wireMock.resetAll();
+        circuitBreakerRegistry.getAllCircuitBreakers()
+                .forEach(cb -> cb.reset());
     }
 
     @DynamicPropertySource

@@ -203,13 +203,16 @@ java -jar build/libs/aviation-api-wrapper-1.0.0.jar \
   --aviation.provider.timeout.connect=1s \
   --aviation.provider.timeout.read=1s
 ```
-Make 6 requests to fill the sliding window past the minimum (5 calls):
+
+> **How it works:** Each user request counts as **1 call** in the circuit breaker's sliding window (the retry mechanism is internal — the CB sees one final success/failure per request). The CB requires `minimum-number-of-calls: 5` before evaluating the failure rate. With a `failure-rate-threshold: 50` and 100% failures, the CB opens after the 5th failed request.
+
+Make 7 requests (5 minimum + margin) to trip the circuit breaker:
 ```bash
-for i in $(seq 1 6); do
+for i in $(seq 1 7); do
   echo "Request $i: $(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/v1/airports/ATL)"
 done
 ```
-**Expected**: All return `502` (Bad Gateway - provider unavailable after retries exhaust)
+**Expected**: First ~5 return `502` (Bad Gateway — provider unavailable after retries exhaust), then remaining requests return `503` (Service Unavailable — circuit breaker is open, no upstream call attempted).
 
 Now check the circuit breaker state:
 ```bash

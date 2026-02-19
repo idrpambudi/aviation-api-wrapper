@@ -36,7 +36,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ProviderUnavailableException.class)
     public ResponseEntity<ErrorResponseDto> handleProviderUnavailable(ProviderUnavailableException ex,
                                                                       HttpServletRequest request) {
-        log.error("Upstream provider unavailable: {}", ex.getMessage(), ex);
+        log.warn("Upstream provider unavailable: {}", ex.getMessage());
         return buildResponse(HttpStatus.BAD_GATEWAY, "Upstream aviation data provider is unavailable", request);
     }
 
