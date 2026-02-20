@@ -3,6 +3,7 @@ package com.sportygroup.aviation.domain.service;
 import com.sportygroup.aviation.domain.exception.AirportNotFoundException;
 import com.sportygroup.aviation.domain.exception.ProviderUnavailableException;
 import com.sportygroup.aviation.domain.model.Airport;
+import com.sportygroup.aviation.domain.model.CacheLookupResult;
 import com.sportygroup.aviation.domain.port.outbound.AirportCachePort;
 import com.sportygroup.aviation.domain.port.outbound.AirportDataProvider;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
@@ -19,7 +20,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
-import static org.mockito.Mockito.lenient;
 
 @ExtendWith(MockitoExtension.class)
 class AirportServiceTest {
@@ -53,7 +53,7 @@ class AirportServiceTest {
 
     @Test
     void shouldReturnCachedAirport() {
-        when(airportCachePort.get("ATL")).thenReturn(Optional.of(SAMPLE_AIRPORT));
+        when(airportCachePort.get("ATL")).thenReturn(new CacheLookupResult.Found(SAMPLE_AIRPORT));
 
         Airport result = airportService.getAirport("ATL");
 
@@ -63,7 +63,7 @@ class AirportServiceTest {
 
     @Test
     void shouldFetchFromProviderOnCacheMiss() {
-        when(airportCachePort.get("ATL")).thenReturn(Optional.empty());
+        when(airportCachePort.get("ATL")).thenReturn(new CacheLookupResult.Miss());
         when(airportDataProvider.fetchAirport("ATL")).thenReturn(Optional.of(SAMPLE_AIRPORT));
 
         Airport result = airportService.getAirport("ATL");
@@ -74,7 +74,7 @@ class AirportServiceTest {
 
     @Test
     void shouldNormalizeCodeToUpperCase() {
-        when(airportCachePort.get("ATL")).thenReturn(Optional.empty());
+        when(airportCachePort.get("ATL")).thenReturn(new CacheLookupResult.Miss());
         when(airportDataProvider.fetchAirport("ATL")).thenReturn(Optional.of(SAMPLE_AIRPORT));
 
         Airport result = airportService.getAirport("atl");
@@ -85,19 +85,21 @@ class AirportServiceTest {
 
     @Test
     void shouldThrowNotFoundWhenProviderReturnsEmpty() {
-        when(airportCachePort.get("ZZZZ")).thenReturn(Optional.empty());
+        when(airportCachePort.get("ZZZZ")).thenReturn(new CacheLookupResult.Miss());
         when(airportDataProvider.fetchAirport("ZZZZ")).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> airportService.getAirport("ZZZZ"))
                 .isInstanceOf(AirportNotFoundException.class)
                 .hasMessageContaining("ZZZZ");
+
+        verify(airportCachePort).putNotFound("ZZZZ");
     }
 
     @Test
     void shouldFallbackToStaleCacheOnProviderFailure() {
         when(airportCachePort.get("ATL"))
-                .thenReturn(Optional.empty())
-                .thenReturn(Optional.of(SAMPLE_AIRPORT));
+                .thenReturn(new CacheLookupResult.Miss())
+                .thenReturn(new CacheLookupResult.Found(SAMPLE_AIRPORT));
         when(airportDataProvider.fetchAirport("ATL")).thenThrow(new RuntimeException("Connection timeout"));
 
         Airport result = airportService.getAirport("ATL");
@@ -107,7 +109,7 @@ class AirportServiceTest {
 
     @Test
     void shouldThrowProviderUnavailableWhenNoFallback() {
-        when(airportCachePort.get("ATL")).thenReturn(Optional.empty());
+        when(airportCachePort.get("ATL")).thenReturn(new CacheLookupResult.Miss());
         when(airportDataProvider.fetchAirport("ATL")).thenThrow(new RuntimeException("Connection timeout"));
 
         assertThatThrownBy(() -> airportService.getAirport("ATL"))
@@ -116,12 +118,49 @@ class AirportServiceTest {
 
     @Test
     void shouldPropagateCallNotPermittedExceptionWhenCircuitBreakerOpen() {
-        when(airportCachePort.get("ATL")).thenReturn(Optional.empty());
+        when(airportCachePort.get("ATL")).thenReturn(new CacheLookupResult.Miss());
         CallNotPermittedException cbException = mock(CallNotPermittedException.class);
         when(airportDataProvider.fetchAirport("ATL")).thenThrow(cbException);
 
         assertThatThrownBy(() -> airportService.getAirport("ATL"))
                 .isInstanceOf(CallNotPermittedException.class)
                 .isSameAs(cbException);
+    }
+
+    // --- Negative cache tests ---
+
+    @Test
+    void shouldReturnNotFoundFromNegativeCache() {
+        when(airportCachePort.get("ZZZZ")).thenReturn(new CacheLookupResult.NotFound());
+
+        assertThatThrownBy(() -> airportService.getAirport("ZZZZ"))
+                .isInstanceOf(AirportNotFoundException.class)
+                .hasMessageContaining("ZZZZ");
+
+        verify(airportDataProvider, never()).fetchAirport(any());
+    }
+
+    @Test
+    void shouldCacheNegativeResultWhenProviderReturnsEmpty() {
+        when(airportCachePort.get("ZZZZ")).thenReturn(new CacheLookupResult.Miss());
+        when(airportDataProvider.fetchAirport("ZZZZ")).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> airportService.getAirport("ZZZZ"))
+                .isInstanceOf(AirportNotFoundException.class);
+
+        verify(airportCachePort).putNotFound("ZZZZ");
+        verify(airportCachePort, never()).put(eq("ZZZZ"), any());
+    }
+
+    @Test
+    void shouldNotTreatNegativeCacheAsFallbackOnProviderFailure() {
+        when(airportCachePort.get("ZZZZ"))
+                .thenReturn(new CacheLookupResult.Miss())
+                .thenReturn(new CacheLookupResult.NotFound());
+        when(airportDataProvider.fetchAirport("ZZZZ"))
+                .thenThrow(new RuntimeException("Connection timeout"));
+
+        assertThatThrownBy(() -> airportService.getAirport("ZZZZ"))
+                .isInstanceOf(ProviderUnavailableException.class);
     }
 }

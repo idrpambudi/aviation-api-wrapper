@@ -1,7 +1,9 @@
 package com.sportygroup.aviation.adapter.inbound.rest;
 
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.client.WireMock;
+import com.sportygroup.aviation.domain.model.Airport;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -13,6 +15,8 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+
+import java.util.Optional;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static org.hamcrest.Matchers.is;
@@ -29,6 +33,9 @@ class AirportControllerIntegrationTest {
 
     @Autowired
     private CircuitBreakerRegistry circuitBreakerRegistry;
+
+    @Autowired
+    private Cache<String, Optional<Airport>> airportCache;
 
     private static WireMockServer wireMock;
 
@@ -58,16 +65,18 @@ class AirportControllerIntegrationTest {
     }
 
     @BeforeEach
-    void resetWireMockAndCircuitBreaker() {
+    void resetWireMockAndCircuitBreakerAndCache() {
         wireMock.resetAll();
         circuitBreakerRegistry.getAllCircuitBreakers()
                 .forEach(cb -> cb.reset());
+        airportCache.invalidateAll();
     }
 
     @DynamicPropertySource
     static void configureProperties(DynamicPropertyRegistry registry) {
         registry.add("aviation.provider.base-url", () -> "http://localhost:" + wireMock.port());
         registry.add("aviation.cache.ttl", () -> "1s");
+        registry.add("aviation.cache.negative-ttl", () -> "5s");
         registry.add("aviation.rate-limit.client.requests-per-minute", () -> "1000");
         registry.add("aviation.rate-limit.endpoint.requests-per-hour", () -> "10000");
     }
@@ -147,5 +156,24 @@ class AirportControllerIntegrationTest {
         mockMvc.perform(get("/api/v1/airports/atl"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.icao", is("KATL")));
+    }
+
+    @Test
+    void shouldCacheNotFoundAndAvoidSecondUpstreamCall() throws Exception {
+        wireMock.stubFor(WireMock.get(urlPathEqualTo("/v1/airports"))
+                .withQueryParam("apt", equalTo("ZZZZ"))
+                .willReturn(okJson("{\"ZZZZ\":[]}")));
+
+        // First call: hits upstream, gets not-found, caches negative result
+        mockMvc.perform(get("/api/v1/airports/ZZZZ"))
+                .andExpect(status().isNotFound());
+
+        // Second call: should hit negative cache, NOT reach upstream again
+        mockMvc.perform(get("/api/v1/airports/ZZZZ"))
+                .andExpect(status().isNotFound());
+
+        // Verify upstream was called exactly once
+        wireMock.verify(1, getRequestedFor(urlPathEqualTo("/v1/airports"))
+                .withQueryParam("apt", equalTo("ZZZZ")));
     }
 }

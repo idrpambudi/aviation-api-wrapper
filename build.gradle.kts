@@ -1,5 +1,6 @@
 plugins {
     java
+    application
     id("org.springframework.boot") version "3.4.2"
     id("io.spring.dependency-management") version "1.1.7"
 }
@@ -49,6 +50,10 @@ dependencies {
     testImplementation("org.wiremock:wiremock-standalone:3.10.0")
     testImplementation("com.tngtech.archunit:archunit-junit5:1.3.0")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+application {
+    mainClass.set("com.sportygroup.aviation.AviationApiWrapperApplication")
 }
 
 tasks.withType<Test> {

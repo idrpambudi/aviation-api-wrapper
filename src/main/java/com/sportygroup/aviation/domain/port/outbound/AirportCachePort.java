@@ -1,13 +1,14 @@
 package com.sportygroup.aviation.domain.port.outbound;
 
 import com.sportygroup.aviation.domain.model.Airport;
-
-import java.util.Optional;
+import com.sportygroup.aviation.domain.model.CacheLookupResult;
 
 public interface AirportCachePort {
-    Optional<Airport> get(String code);
+    CacheLookupResult get(String code);
 
     void put(String code, Airport airport);
+
+    void putNotFound(String code);
 
     void evict(String code);
 }

@@ -88,7 +88,7 @@ curl -s http://localhost:8080/api/v1/airports/ORD > /dev/null
 ```bash
 curl -s http://localhost:8080/actuator/prometheus | grep "airport_cache"
 ```
-**Expected**: `airport_cache_hits_total` and `airport_cache_misses_total` counters incrementing
+**Expected**: `airport_cache_hits_total`, `airport_cache_misses_total`, and `airport_cache_negative_hits_total` counters
 
 ### 2.3 Cache TTL expiry
 Restart with a short TTL to observe expiry:
@@ -103,6 +103,41 @@ sleep 11
 curl -s http://localhost:8080/api/v1/airports/ATL > /dev/null   # miss again (expired)
 ```
 **Verify in logs**: Third call shows "Cache miss" again
+
+### 2.4 Negative cache - not-found codes
+Non-existent airport codes are cached with a shorter TTL (30 minutes by default) to avoid spamming the upstream API.
+```bash
+# Call 1 - cache miss, hits upstream, upstream returns empty → caches negative result
+curl -s http://localhost:8080/api/v1/airports/ZZZZ | python3 -m json.tool
+# Expected: 404
+
+# Call 2 - negative cache hit, does NOT hit upstream
+curl -s http://localhost:8080/api/v1/airports/ZZZZ | python3 -m json.tool
+# Expected: 404 (instant — no upstream call)
+```
+**Verify in app logs**:
+- Call 1: `Cache miss for code: ZZZZ, fetching from provider` → `Cached negative result for code: ZZZZ`
+- Call 2: `Negative cache hit for code: ZZZZ` (no "fetching from provider" log)
+
+**Verify via Prometheus**:
+```bash
+curl -s http://localhost:8080/actuator/prometheus | grep "airport_cache_negative_hits"
+```
+**Expected**: `airport_cache_negative_hits_total` increments after call 2
+
+### 2.5 Negative cache TTL expiry
+Restart with a short negative TTL:
+```bash
+java -jar build/libs/aviation-api-wrapper-1.0.0.jar --aviation.cache.negative-ttl=10s
+```
+Then:
+```bash
+curl -s http://localhost:8080/api/v1/airports/ZZZZ > /dev/null   # miss → caches negative
+curl -s http://localhost:8080/api/v1/airports/ZZZZ > /dev/null   # negative hit
+sleep 11
+curl -s http://localhost:8080/api/v1/airports/ZZZZ > /dev/null   # miss again (negative expired)
+```
+**Verify in logs**: Third call shows "Cache miss" again (negative entry expired)
 
 ---
 
@@ -204,15 +239,15 @@ java -jar build/libs/aviation-api-wrapper-1.0.0.jar \
   --aviation.provider.timeout.read=1s
 ```
 
-> **How it works:** Each user request counts as **1 call** in the circuit breaker's sliding window (the retry mechanism is internal — the CB sees one final success/failure per request). The CB requires `minimum-number-of-calls: 5` before evaluating the failure rate. With a `failure-rate-threshold: 50` and 100% failures, the CB opens after the 5th failed request.
+> **How it works:** `@CircuitBreaker` is the outer decorator and `@Retry` is the inner one, so each **retry attempt** passes through the circuit breaker separately. With `max-attempts: 3`, a single HTTP request generates **3 CB calls**. The CB requires `minimum-number-of-calls: 5` before evaluating the failure rate. So after just **2 HTTP requests** (= 6 CB calls), the CB has enough samples and sees 100% failure rate (above the 50% threshold), causing it to open mid-way through request 2.
 
-Make 7 requests (5 minimum + margin) to trip the circuit breaker:
+Send 5 requests to trip the circuit breaker:
 ```bash
-for i in $(seq 1 7); do
+for i in $(seq 1 5); do
   echo "Request $i: $(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/v1/airports/ATL)"
 done
 ```
-**Expected**: First ~5 return `502` (Bad Gateway — provider unavailable after retries exhaust), then remaining requests return `503` (Service Unavailable — circuit breaker is open, no upstream call attempted).
+**Expected**: First 1–2 return `502` (Bad Gateway — provider unavailable after retries exhaust), then remaining requests return `503` (Service Unavailable — circuit breaker is open, no upstream call attempted).
 
 Now check the circuit breaker state:
 ```bash
@@ -227,13 +262,36 @@ curl -s http://localhost:8080/api/v1/airports/ORD | python3 -m json.tool
 **Expected**: `503` - `"Service temporarily unavailable. The upstream provider is experiencing issues."`
 This returns immediately (no upstream call attempted - circuit is open).
 
-### 4.4 Circuit breaker recovery - OPEN to HALF_OPEN
-Wait 30 seconds for the circuit breaker to transition:
+### 4.4 Circuit breaker recovery - OPEN → HALF_OPEN → trial calls
+
+The CB transitions to HALF_OPEN **lazily** — it doesn't happen on a background timer. After `wait-duration-in-open-state: 30s` elapses, the CB is *ready* to accept trial calls, but the transition only occurs when the **next request arrives**. The health endpoint will still report `OPEN` until a request triggers the transition.
+
+**Test it** (still running with the dead upstream from 4.2):
 ```bash
-sleep 30
+# Wait for the open-state duration to elapse
+sleep 31
+
+# Health endpoint still shows OPEN — no request has triggered the transition yet
 curl -s http://localhost:8080/actuator/health | python3 -m json.tool | grep "circuitBreakerState"
+# Expected: "circuitBreakerState": "OPEN"
+
+# Now send a request — this triggers the HALF_OPEN transition and becomes a trial call
+curl -s -o /dev/null -w 'HTTP %{http_code}\n' http://localhost:8080/api/v1/airports/ATL
+# Expected: 502 (NOT 503!) — the request went through to the upstream as a trial call and failed
+# If you see 503, the 30s hasn't fully elapsed yet — wait a bit and retry
+
+# The CB allowed 3 trial calls (one per retry attempt), all failed → back to OPEN
+curl -s http://localhost:8080/actuator/health | python3 -m json.tool | grep "circuitBreakerState"
+# Expected: "circuitBreakerState": "OPEN" (trials failed, so it re-opened)
 ```
-**Expected**: `"circuitBreakerState": "HALF_OPEN"` - the next 3 calls are trial calls to test if the upstream has recovered.
+
+**How to distinguish**: `502` = trial call (request reached the upstream), `503` = CB still blocking (request rejected immediately).
+
+**Full recovery test** — to see the CB actually close again:
+1. Kill the app running with the dead upstream
+2. Restart with the real upstream: `java -jar build/libs/aviation-api-wrapper-1.0.0.jar`
+3. Trip the CB again using section 4.2 (temporarily override to dead upstream is not possible at runtime, so this requires restarting — or simply observe step 4 after the CB is already open)
+4. Wait 31 seconds, then send a request — it returns `200` (trial succeeds), and after 3 successful trials the CB transitions to `CLOSED`
 
 ### 4.5 Circuit breaker Prometheus metrics
 ```bash
@@ -248,7 +306,7 @@ curl -s http://localhost:8080/actuator/prometheus | grep "resilience4j_circuitbr
 
 ## 5. Retry Mechanism Tests
 
-**Settings recap**: 3 attempts total (1 initial + 2 retries). Backoff: 500ms to 1000ms. Only retries on `ResourceAccessException` (timeouts) and `HttpServerErrorException` (5xx).
+**Settings recap**: 3 attempts total (1 initial + 2 retries). Exponential backoff: 500ms → 1000ms (multiplier 2). Only retries on `ResourceAccessException` (timeouts) and `HttpServerErrorException` (5xx).
 
 ### 5.1 Observe retries on connection failure
 Start with a broken upstream:
@@ -263,7 +321,7 @@ time curl -s http://localhost:8080/api/v1/airports/ATL | python3 -m json.tool
 ```
 **Expected**:
 - Response is `502` (Bad Gateway)
-- **Total time**: ~3-4 seconds (3 attempts x 1s connect timeout + 500ms + 1000ms backoff)
+- **Total time**: ~4.5 seconds (3 attempts × 1s connect timeout + 500ms + 1000ms exponential backoff)
 - **App logs**: You'll see 3 "Fetching airport data from AviationAPI" log lines
 
 ### 5.2 No retry on 404 (airport not found)
@@ -320,6 +378,7 @@ curl -s http://localhost:8080/actuator/prometheus | grep "^airport_"
 **Expected**:
 - `airport_cache_hits_total`
 - `airport_cache_misses_total`
+- `airport_cache_negative_hits_total`
 - `airport_ratelimit_rejected_total{type="client"}`
 - `airport_ratelimit_rejected_total{type="endpoint"}`
 - `airport_request_duration_seconds` (p50/p95/p99)
@@ -365,11 +424,11 @@ curl -s http://localhost:8080/v3/api-docs | python3 -m json.tool | head -20
 ## 9. Automated Test Suite
 
 ```bash
-# All 21 tests
+# All 32 tests
 ./gradlew clean test
 
 # Unit tests only
-./gradlew test --tests "*ServiceTest" --tests "*AdapterTest"
+./gradlew test --tests "*ServiceTest" --tests "*AdapterTest" --tests "*CacheAdapterTest"
 
 # Integration tests only
 ./gradlew test --tests "*IntegrationTest"
@@ -385,6 +444,7 @@ curl -s http://localhost:8080/v3/api-docs | python3 -m json.tool | head -20
 | What | Flag | Example value |
 |---|---|---|
 | Cache TTL | `--aviation.cache.ttl=` | `10s`, `1h` |
+| Negative cache TTL | `--aviation.cache.negative-ttl=` | `10s`, `30m` |
 | Client rate limit | `--aviation.rate-limit.client.requests-per-minute=` | `5` |
 | Endpoint rate limit | `--aviation.rate-limit.endpoint.requests-per-hour=` | `5` |
 | Upstream URL | `--aviation.provider.base-url=` | `http://localhost:9999` |

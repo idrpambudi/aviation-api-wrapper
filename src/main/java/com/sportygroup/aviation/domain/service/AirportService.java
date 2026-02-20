@@ -3,6 +3,7 @@ package com.sportygroup.aviation.domain.service;
 import com.sportygroup.aviation.domain.exception.AirportNotFoundException;
 import com.sportygroup.aviation.domain.exception.ProviderUnavailableException;
 import com.sportygroup.aviation.domain.model.Airport;
+import com.sportygroup.aviation.domain.model.CacheLookupResult;
 import com.sportygroup.aviation.domain.port.inbound.GetAirportUseCase;
 import com.sportygroup.aviation.domain.port.outbound.AirportCachePort;
 import com.sportygroup.aviation.domain.port.outbound.AirportDataProvider;
@@ -25,12 +26,19 @@ public class AirportService implements GetAirportUseCase {
     public Airport getAirport(String code) {
         String normalizedCode = code.toUpperCase().trim();
 
-        Optional<Airport> cached = airportCachePort.get(normalizedCode);
-        if (cached.isPresent()) {
+        CacheLookupResult cacheResult = airportCachePort.get(normalizedCode);
+
+        if (cacheResult instanceof CacheLookupResult.Found found) {
             log.debug("Cache hit for code: {}", normalizedCode);
-            return cached.get();
+            return found.airport();
         }
 
+        if (cacheResult instanceof CacheLookupResult.NotFound) {
+            log.debug("Negative cache hit for code: {}", normalizedCode);
+            throw new AirportNotFoundException(normalizedCode);
+        }
+
+        // CacheLookupResult.Miss — fetch from upstream
         log.debug("Cache miss for code: {}, fetching from provider: {}",
                 normalizedCode, airportDataProvider.getProviderName());
 
@@ -42,6 +50,7 @@ public class AirportService implements GetAirportUseCase {
                 return airport.get();
             }
 
+            airportCachePort.putNotFound(normalizedCode);
             throw new AirportNotFoundException(normalizedCode);
         } catch (AirportNotFoundException e) {
             throw e;
@@ -52,11 +61,12 @@ public class AirportService implements GetAirportUseCase {
             log.warn("Provider {} failed for code: {}, checking stale cache",
                     airportDataProvider.getProviderName(), normalizedCode, e);
 
-            // Fallback: return stale cache if available (cache adapter may have stale entries)
-            Optional<Airport> stale = airportCachePort.get(normalizedCode);
-            if (stale.isPresent()) {
+            // Fallback: only use positive cache entries — a negative entry doesn't help
+            // when the provider is down (we can't trust that the airport truly doesn't exist)
+            CacheLookupResult stale = airportCachePort.get(normalizedCode);
+            if (stale instanceof CacheLookupResult.Found found) {
                 log.info("Serving stale cache for code: {}", normalizedCode);
-                return stale.get();
+                return found.airport();
             }
 
             throw new ProviderUnavailableException(airportDataProvider.getProviderName(), e);
